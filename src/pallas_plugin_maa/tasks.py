@@ -78,9 +78,14 @@ STAGE_SETTING_MAX = 4
 SETTINGS_STAGE_REMOTE = "Settings-Stage1"
 
 SETTINGS_TYPES = frozenset({
-    "Settings-ConnectionAddress",
+    "Settings-ConnectAddress",
     SETTINGS_STAGE_REMOTE,
 })
+
+LEGACY_REMOTE_TASK_TYPE_ALIASES = {
+    "LinkStart-Reclamation": "Toolbox-Reclamation",
+    "Settings-ConnectionAddress": "Settings-ConnectAddress",
+}
 
 COMBAT_COMMAND_PHRASE = "牛牛作战"
 # TODO：MAA 远控 LinkStart-Combat 在含「剩余理智」等辅助 FightTask 时失败；官方合并 PR 后改回 LinkStart-Combat
@@ -90,6 +95,7 @@ COMBAT_PREP_TASK_TYPES = frozenset({"LinkStart-Combat"})
 TOOLBOX_TYPES = frozenset({
     "Toolbox-GachaOnce",
     "Toolbox-GachaTenTimes",
+    "Toolbox-Reclamation",
 })
 
 IMMEDIATE_TYPES = frozenset({
@@ -110,6 +116,7 @@ ALLOWED_REMOTE_TASK_TYPES: frozenset[str] = (
     | frozenset(LINK_START_SUBTYPES)
     | SETTINGS_TYPES
     | TOOLBOX_TYPES
+    | frozenset(LEGACY_REMOTE_TASK_TYPE_ALIASES)
     | IMMEDIATE_TYPES
 )
 
@@ -167,7 +174,7 @@ MAA_CONTROL_COMMAND_HELPS: tuple[MaaControlCommandHelp, ...] = (
     ),
     MaaControlCommandHelp(
         "牛牛盐酸",
-        "LinkStart-Reclamation",
+        "Toolbox-Reclamation",
         "仅执行「生息演算」子项（盐酸等，依 MAA 配置）。",
     ),
     MaaControlCommandHelp(
@@ -210,7 +217,7 @@ SETTINGS_STAGE_PREFIX = "牛牛设置关卡 "
 _MAA_SETTINGS_COMMAND_HELPS: tuple[MaaControlCommandHelp, ...] = (
     MaaControlCommandHelp(
         "牛牛设置连接 <值>",
-        "Settings-ConnectionAddress",
+        "Settings-ConnectAddress",
         "修改 MAA 连接地址（如模拟器 adb 地址）。",
     ),
     MaaControlCommandHelp(
@@ -332,7 +339,10 @@ def canonical_remote_task_types() -> dict[str, str]:
 
 
 def canonical_remote_task_type(raw: str) -> str | None:
-    return canonical_remote_task_types().get((raw or "").strip().casefold())
+    task_type = canonical_remote_task_types().get((raw or "").strip().casefold())
+    if task_type is None:
+        return None
+    return LEGACY_REMOTE_TASK_TYPE_ALIASES.get(task_type, task_type)
 
 
 def is_combat_control_command(command_line: str, specs: list[MaaTaskSpec]) -> bool:
@@ -359,7 +369,10 @@ def expand_command_specs(
 
 
 def build_task_payload(task_id: str, spec: MaaTaskSpec) -> dict[str, Any]:
-    payload: dict[str, Any] = {"id": task_id, "type": spec.task_type}
+    payload: dict[str, Any] = {
+        "id": task_id,
+        "type": canonical_remote_task_type(spec.task_type) or spec.task_type,
+    }
     if spec.params is not None:
         payload["params"] = spec.params
     return payload
@@ -381,7 +394,7 @@ def parse_command_specs(text: str) -> list[MaaTaskSpec] | None:
     if matches_text_prefix(line, SETTINGS_CONNECTION_PREFIX):
         value = peel_text_prefix(line, SETTINGS_CONNECTION_PREFIX)
         if value:
-            return [MaaTaskSpec("Settings-ConnectionAddress", value)]
+            return [MaaTaskSpec("Settings-ConnectAddress", value)]
         return None
 
     if matches_text_prefix(line, SETTINGS_STAGE_PREFIX):

@@ -11,6 +11,9 @@ from ulid import ULID
 
 from .tasks import MaaTaskSpec, build_task_payload, normalize_device_id
 
+_REPORT_RETRY_BASE_SEC = 5
+_REPORT_RETRY_MAX_SEC = 300
+
 
 @dataclass(slots=True)
 class NotifyTarget:
@@ -28,7 +31,22 @@ class PendingTask:
     params: str | None
     notify: NotifyTarget
     created_at: float = field(default_factory=time.time)
+    pulled_at: float | None = None
     reported: bool = False
+    report_status: str = ""
+    report_payload: str = ""
+    report_state: str = ""
+    report_attempts: int = 0
+    report_claim: int = 0
+    report_next_attempt_at: float = 0
+
+
+@dataclass(frozen=True, slots=True)
+class PendingReport:
+    task: PendingTask
+    status: str
+    payload: str
+    claim_id: int
 
 
 def pending_task_to_dict(task: PendingTask) -> dict[str, Any]:
@@ -44,7 +62,14 @@ def pending_task_to_dict(task: PendingTask) -> dict[str, Any]:
             "group_id": task.notify.group_id,
         },
         "created_at": float(task.created_at),
+        "pulled_at": task.pulled_at,
         "reported": bool(task.reported),
+        "report_status": task.report_status,
+        "report_payload": task.report_payload,
+        "report_state": task.report_state,
+        "report_attempts": task.report_attempts,
+        "report_claim": task.report_claim,
+        "report_next_attempt_at": task.report_next_attempt_at,
     }
 
 
@@ -71,7 +96,14 @@ def pending_task_from_dict(data: dict[str, Any]) -> PendingTask | None:
             params=data.get("params"),
             notify=notify,
             created_at=float(data.get("created_at") or time.time()),
+            pulled_at=float(data["pulled_at"]) if data.get("pulled_at") is not None else None,
             reported=bool(data.get("reported")),
+            report_status=str(data.get("report_status") or ""),
+            report_payload=str(data.get("report_payload") or ""),
+            report_state=str(data.get("report_state") or ""),
+            report_attempts=int(data.get("report_attempts") or 0),
+            report_claim=int(data.get("report_claim") or 0),
+            report_next_attempt_at=float(data.get("report_next_attempt_at") or 0),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -118,7 +150,7 @@ def match_device_ref(ref: str, devices: dict[str, DeviceRecord]) -> tuple[str | 
 class MaaStore:
     """MAA 设备登记、任务队列（内存）；已绑定设备列表持久化到 UserConfig。
 
-    队列仅按 user+device 过滤后交给 getTask，不替 MAA 做唤醒或子项前置。见 docs/plugins/maa/README.md「维护者说明」。
+    队列按 user+device 返回给 getTask，已拉取任务保留至状态汇报；不替 MAA 做唤醒或子项前置。
     """
 
     def __init__(self) -> None:
@@ -397,30 +429,125 @@ class MaaStore:
         else:
             key_user, key_device = user.strip(), norm
             async with self._lock:
+                now = time.time()
                 items = [
                     t
                     for t in self._pending.values()
-                    if t.user == key_user and t.device == key_device and not t.reported
+                    if t.user == key_user and t.device == key_device and not t.reported and not t.report_state
                 ]
+                for task in items:
+                    if task.pulled_at is None:
+                        task.pulled_at = now
         return [
             build_task_payload(t.task_id, MaaTaskSpec(t.task_type, t.params))
             for t in sorted(items, key=lambda x: x.created_at)
         ]
 
-    async def mark_reported(self, task_id: str) -> PendingTask | None:
+    async def claim_report(
+        self,
+        task_id: str,
+        user: str,
+        device: str,
+        status: str,
+        payload: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[PendingReport | None, bool]:
+        user_key = (user or "").strip()
+        norm = normalize_device_id(device)
+        report_id = (task_id or "").strip()
+
         if shard_ctx.sharding_active():
             from pallas.core.platform.shard.coord.maa_pending_registry import (
                 mark_reported_sync,
             )
 
-            raw = await asyncio.to_thread(mark_reported_sync, task_id)
-            return pending_task_from_dict(raw) if raw else None
+            raw = await asyncio.to_thread(mark_reported_sync, report_id)
+            task = pending_task_from_dict(raw) if raw else None
+            if task is None:
+                return None, True
+            return PendingReport(task, status, payload, 0), True
+
+        if not user_key.isascii() or not user_key.isdecimal() or not norm or not report_id:
+            return None, True
+
+        current = time.time() if now is None else now
+        async with self._lock:
+            task = self._pending.get(report_id)
+            if (
+                not task
+                or task.user != user_key
+                or task.device != norm
+                or task.pulled_at is None
+                or task.reported
+                or task.report_state == "delivered"
+                or task.report_state == "sending"
+                or (task.report_state == "pending" and task.report_next_attempt_at > current)
+            ):
+                return None, True
+            if not task.report_state:
+                task.report_status = (status or "").strip()[:64] or "UNKNOWN"
+                task.report_payload = payload or ""
+            task.report_state = "sending"
+            task.report_attempts += 1
+            task.report_claim += 1
+            task.report_next_attempt_at = 0
+            return PendingReport(task, task.report_status, task.report_payload, task.report_claim), True
+
+    async def complete_report(self, report: PendingReport) -> bool:
+        task_id = report.task.task_id
+        if shard_ctx.sharding_active():
+            return True
         async with self._lock:
             task = self._pending.get(task_id)
-            if not task:
-                return None
+            if not task or task.report_state != "sending" or task.report_claim != report.claim_id:
+                return False
             task.reported = True
-            return task
+            task.report_state = "delivered"
+            task.report_payload = ""
+            task.report_next_attempt_at = 0
+            return True
+
+    async def fail_report(self, report: PendingReport, *, now: float | None = None) -> bool:
+        task_id = report.task.task_id
+        if shard_ctx.sharding_active():
+            return False
+        current = time.time() if now is None else now
+        async with self._lock:
+            task = self._pending.get(task_id)
+            if not task or task.report_state != "sending" or task.report_claim != report.claim_id:
+                return False
+            delay = min(
+                _REPORT_RETRY_BASE_SEC * 2 ** min(max(task.report_attempts - 1, 0), 6),
+                _REPORT_RETRY_MAX_SEC,
+            )
+            task.report_state = "pending"
+            task.report_next_attempt_at = current + delay
+            return True
+
+    async def claim_pending_reports(
+        self,
+        *,
+        now: float | None = None,
+    ) -> list[PendingReport]:
+        current = time.time() if now is None else now
+        if shard_ctx.sharding_active():
+            return []
+
+        reports: list[PendingReport] = []
+        async with self._lock:
+            for task in self._pending.values():
+                if task.reported or task.report_state != "pending":
+                    continue
+                if task.report_next_attempt_at > current:
+                    continue
+                task.report_state = "sending"
+                task.report_attempts += 1
+                task.report_claim += 1
+                task.report_next_attempt_at = 0
+                reports.append(PendingReport(task, task.report_status, task.report_payload, task.report_claim))
+                break
+        return reports
 
     async def pending_count_for_user(self, qq_id: int) -> int:
         user_key = str(qq_id)
@@ -431,7 +558,9 @@ class MaaStore:
 
             return await asyncio.to_thread(pending_count_for_user_sync, user_key)
         async with self._lock:
-            return sum(1 for t in self._pending.values() if t.user == user_key and not t.reported)
+            return sum(
+                1 for t in self._pending.values() if t.user == user_key and not t.reported and not t.report_state
+            )
 
     async def pending_count_for_device(self, qq_id: int, device: str) -> int:
         norm = normalize_device_id(device)
@@ -445,10 +574,14 @@ class MaaStore:
 
             return await asyncio.to_thread(pending_count_for_device_sync, user_key, norm)
         async with self._lock:
-            return sum(1 for t in self._pending.values() if t.user == user_key and t.device == norm and not t.reported)
+            return sum(
+                1
+                for t in self._pending.values()
+                if t.user == user_key and t.device == norm and not t.reported and not t.report_state
+            )
 
     async def clear_pending(self, qq_id: int, *, device: str | None = None) -> int:
-        """移除未汇报任务；device 为 None 时清空该 QQ 全部待拉取任务。"""
+        """移除未拉取任务；device 为 None 时清空该 QQ 全部设备的未拉取任务。"""
         user_key = str(qq_id)
         norm = normalize_device_id(device) if device else None
         if shard_ctx.sharding_active():
@@ -461,7 +594,11 @@ class MaaStore:
             remove_ids = [
                 tid
                 for tid, t in self._pending.items()
-                if t.user == user_key and not t.reported and (norm is None or t.device == norm)
+                if t.user == user_key
+                and not t.reported
+                and not t.report_state
+                and t.pulled_at is None
+                and (norm is None or t.device == norm)
             ]
             for tid in remove_ids:
                 del self._pending[tid]
@@ -479,7 +616,7 @@ class MaaStore:
         counts: dict[str, int] = {}
         async with self._lock:
             for t in self._pending.values():
-                if t.user != user_key or t.reported:
+                if t.user != user_key or t.reported or t.report_state:
                     continue
                 if norm is not None and t.device != norm:
                     continue

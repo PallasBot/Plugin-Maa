@@ -43,6 +43,14 @@ Pallas-Bot 支持单进程，也支持 **hub + 多个 worker** 的多进程部�
 
 详见：[多进程分片 · 架构说明](https://PallasBot.github.io/Pallas-Bot-Docs/architecture/bot-process-sharding)
 
+## HTTP 与任务状态
+
+- 单进程下 `getTask`、`reportStatus` 插件端请求体上限为 **80 MiB**，按实际接收字节检查且不依赖 `Content-Length`；MAA 协议说明截图 Base64 可能达数十 MB，反向代理也须允许至少 80 MiB 请求体。遗留分片 hub 路由未改造，会先缓冲请求再由 worker 校验。
+- 清队列只移除 MAA 尚未拉取的任务；已拉取任务仍保留以接收后续汇报。
+- 单进程汇报需同时匹配任务、QQ 用户标识符与设备标识符。通知失败会在当前进程内自动重试，重复汇报不会并行触发投递。
+- 这些字段仅在单进程路径用于归属校验，**不是身份认证**；接口没有请求签名或凭据鉴权，请通过 HTTPS、反向代理或网络 ACL 限制访问。
+- 单进程任务队列和重试状态保存在进程内存中，进程重启会丢失未完成任务/通知。分片沿用旧 Redis 队列和旧汇报路径，本次不提供持久化通知重试。无论哪种模式，发送超时可能发生“对端已收、调用方报错”，因此无法保证 exactly-once。
+
 ## 怎么使用
 
 [MAA 远程控制协议](https://docs.maa.plus/zh-cn/protocol/remote-control-schema.html)：`getTask` / `reportStatus` + QQ 绑定、口令排队、结果回传。

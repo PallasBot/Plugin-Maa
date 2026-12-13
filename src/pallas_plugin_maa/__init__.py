@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from nonebot import get_app, get_driver, logger, on_message
 from nonebot.adapters.onebot.v11 import (
     Bot,
@@ -65,6 +67,7 @@ store = maa_store
 
 @get_driver().on_startup
 async def _register_maa_plugin_coord() -> None:
+    from pallas.core.platform.shard import context as shard_ctx
     from pallas.core.plugin_coord.maa import register_maa_coord
 
     from pallas_plugin_maa.endpoints import normalize_http_path
@@ -74,6 +77,10 @@ async def _register_maa_plugin_coord() -> None:
         get_maa_config=get_maa_config,
         normalize_http_path=normalize_http_path,
     )
+    if not shard_ctx.sharding_active():
+        from .http_api import retry_pending_reports
+
+        asyncio.create_task(retry_pending_reports())
 
 
 __plugin_meta__ = PluginMetadata(

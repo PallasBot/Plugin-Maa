@@ -1,6 +1,6 @@
 [project]
 name = "pallas-plugin-maa"
-version = "4.0.28"
+version = "4.0.29"
 description = "Pallas-Bot 官方扩展：QQ 远控 MAA 与分片 hub 入口。"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -50,3 +50,4 @@ constraint-dependencies = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider"
+asyncio_mode = "auto"

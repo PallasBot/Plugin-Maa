@@ -10,11 +10,50 @@ from pallas.api.config import matches_text_prefix, peel_text_prefix
 # MAA 客户端常见为 32 位十六进制；协议示例亦可能出现标准 UUID
 _DEVICE_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _DEVICE_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_DEVICE_WRAPPERS = (
+    ("<", ">"),
+    ("＜", "＞"),
+    ("「", "」"),
+    ("『", "』"),
+    ("【", "】"),
+    ("[", "]"),
+    ("(", ")"),
+    ("（", "）"),
+    ("{", "}"),
+    ('"', '"'),
+    ("'", "'"),
+    ("`", "`"),
+    ("“", "”"),
+    ("‘", "’"),
+)
+_DEVICE_LABEL_PREFIX_RE = re.compile(r"^(?:设备标识符|设备\s*id|device\s*id|device)\s*[:：]?\s*", re.IGNORECASE)
+_DEVICE_ARG_LABELS = frozenset({"设备", "设备号", "设备标识符", "设备id", "设备编号", "device", "deviceid"})
+
+
+def clean_device_id_text(raw: str) -> str:
+    """去掉复制设备标识符时常见的标签、括号与句读包装。"""
+    text = (raw or "").strip()
+    while text:
+        updated = text.strip()
+        for left, right in _DEVICE_WRAPPERS:
+            if len(updated) >= 2 and updated.startswith(left) and updated.endswith(right):
+                updated = updated[1:-1].strip()
+                break
+        else:
+            stripped = _DEVICE_LABEL_PREFIX_RE.sub("", updated, count=1).strip()
+            if stripped != updated:
+                updated = stripped
+            else:
+                updated = updated.rstrip("。.,，;；").strip()
+        if updated == text:
+            break
+        text = updated
+    return text
 
 
 def normalize_device_id(raw: str) -> str | None:
     """统一为 32 位小写 hex，便于与 MAA 轮询体对齐。"""
-    s = (raw or "").strip()
+    s = clean_device_id_text(raw)
     if not s:
         return None
     compact = s.lower().replace("-", "")
@@ -28,17 +67,17 @@ def normalize_device_id(raw: str) -> str | None:
 def parse_bind_command_args(text: str) -> tuple[str, str]:
     """解析绑定参数：设备标识符与可选别名。
 
-    兼容误写「牛牛绑定MAA设备 <id>」时 NoneBot 将「设备」吃进参数的情况。
+    兼容误写「牛牛绑定MAA设备 <id>」或复制了「设备标识符：<id>」的情况。
     """
     line = (text or "").strip()
     if not line:
         return "", ""
     tokens = line.split()
-    if tokens and tokens[0] == "设备":
+    if tokens and tokens[0].casefold().replace(" ", "") in _DEVICE_ARG_LABELS:
         tokens = tokens[1:]
     if not tokens:
         return "", ""
-    device_part = tokens[0]
+    device_part = clean_device_id_text(tokens[0])
     alias_part = " ".join(tokens[1:]).strip()
     return device_part, alias_part
 
@@ -46,16 +85,17 @@ def parse_bind_command_args(text: str) -> tuple[str, str]:
 def bind_device_id_error(raw: str, qq: str) -> str | None:
     """校验绑定参数；通过则返回 None。"""
     text = (raw or "").strip()
+    cleaned = clean_device_id_text(text)
     if not text:
         return "用法：牛牛绑定MAA <设备标识符> [别名]\n请复制 MAA「远程控制」中的「设备标识符（只读）」。"
-    if text == (qq or "").strip():
+    if cleaned == (qq or "").strip():
         return "你填写的是用户标识符（QQ 号）。请填写 MAA 设置里「设备标识符（只读）」那一项（32 位十六进制）。"
-    if text == "设备":
+    if cleaned in {"设备", "设备标识符", "设备id", "device"}:
         return (
             "不要把「设备」当作标识符。请发：牛牛绑定MAA <32位设备标识符> [别名]\n"
             "（也可发：牛牛绑定MAA设备 <标识符> [别名]）"
         )
-    if normalize_device_id(text) is None:
+    if normalize_device_id(cleaned) is None:
         return "设备标识符格式不正确，请从 MAA「远程控制」完整复制「设备标识符（只读）」。"
     return None
 
@@ -211,6 +251,26 @@ MAA_CONTROL_COMMAND_HELPS: tuple[MaaControlCommandHelp, ...] = (
 
 COMMAND_TASK_MAP: dict[str, str] = {item.phrase: item.task_type for item in MAA_CONTROL_COMMAND_HELPS}
 
+TASK_TYPE_LABELS: dict[str, str] = {
+    "LinkStart": "长草",
+    "LinkStart-WakeUp": "唤醒",
+    "LinkStart-Combat": "作战",
+    "LinkStart-Recruiting": "公招",
+    "LinkStart-Base": "基建",
+    "LinkStart-Mall": "信用商店",
+    "LinkStart-Mission": "领取奖励",
+    "LinkStart-AutoRoguelike": "自动肉鸽",
+    "Toolbox-Reclamation": "生息演算",
+    "CaptureImage": "截图",
+    "CaptureImageNow": "立刻截图",
+    "StopTask": "停止任务",
+    "HeartBeat": "心跳",
+    "Toolbox-GachaOnce": "单抽",
+    "Toolbox-GachaTenTimes": "十连",
+    "Settings-ConnectAddress": "设置连接地址",
+    "Settings-Stage1": "设置关卡",
+}
+
 SETTINGS_CONNECTION_PREFIX = "牛牛设置连接 "
 SETTINGS_STAGE_PREFIX = "牛牛设置关卡 "
 
@@ -240,8 +300,8 @@ def _maa_help_table_section(title: str, items: tuple[MaaControlCommandHelp, ...]
 def format_maa_plugin_usage_brief() -> str:
     """二级帮助页「插件内用法」简报。"""
     return "\n\n".join([
-        "1. 私聊绑定：牛牛绑定MAA <设备标识符> [别名]（设备 id 见 MAA「远程控制」）",
-        "2. MAA 配置：「远程控制」填写上方对接地址；用户标识符填 QQ 号",
+        "1. 私聊绑定：牛牛绑定MAA <设备标识符> [别名]（设备 id 见 MAA「远程控制」，复制时带尖括号也可）",
+        "2. 对接地址：私聊发「牛牛MAA对接地址」，在 MAA「远程控制」填写两条端点；用户标识符填 QQ 号",
         "3. 远控口令：牛牛长草、牛牛作战、牛牛公招等（须已绑定；完整表见上方功能一览第 2 条 → 功能详情）",
         "4. 多设备（私聊）：牛牛MAA状态、牛牛切换MAA设备、牛牛MAA设备名、牛牛清空MAA队列",
     ])
@@ -259,7 +319,8 @@ def format_maa_control_commands_help() -> str:
         _maa_help_table_section("设置", _MAA_SETTINGS_COMMAND_HELPS),
     ]
     return "\n\n".join([
-        "发送完整一行口令（须先私聊绑定）。子项口令不含唤醒，游戏宜在主界面。",
+        "发送完整一行口令（须先私聊绑定）。执行类口令默认完成后自动截图（可在插件配置关闭）；"
+        "子项口令不含唤醒，游戏宜在主界面。",
         *sections,
         "高级：牛牛MAA任务 <type> [params] → 见本插件「MAA 远控（原始 type）」详情。",
     ])
@@ -343,6 +404,32 @@ def canonical_remote_task_type(raw: str) -> str | None:
     if task_type is None:
         return None
     return LEGACY_REMOTE_TASK_TYPE_ALIASES.get(task_type, task_type)
+
+
+def task_type_label(task_type: str) -> str:
+    canonical = canonical_remote_task_type(task_type) or task_type
+    return TASK_TYPE_LABELS.get(canonical, canonical)
+
+
+def format_task_label(task_type: str, params: str | None = None) -> str:
+    label = task_type_label(task_type)
+    return f"{label} {params}" if params else label
+
+
+def format_task_display(spec: MaaTaskSpec, command_line: str = "") -> str:
+    """队列/结果消息中的任务名；作战复用 LinkStart 时按口语命令显示。"""
+    line = (command_line or "").strip()
+    if matches_text_prefix(line, MAA_RAW_TASK_PREFIX):
+        label = spec.task_type
+    elif spec.task_type == COMBAT_COMMAND_TASK_TYPE and line.casefold() == COMBAT_COMMAND_PHRASE.casefold():
+        label = "作战"
+    else:
+        label = task_type_label(spec.task_type)
+    return f"{label} {spec.params}" if spec.params else label
+
+
+def format_stage_plan(stages: list[str]) -> str:
+    return "、".join(stage for stage in stages if stage)
 
 
 def is_combat_control_command(command_line: str, specs: list[MaaTaskSpec]) -> bool:

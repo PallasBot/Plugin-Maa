@@ -9,7 +9,7 @@ from pallas.api.config import UserConfig
 from pallas.core.platform.shard import context as shard_ctx
 from ulid import ULID
 
-from .tasks import MaaTaskSpec, build_task_payload, normalize_device_id
+from .tasks import MaaTaskSpec, build_task_payload, format_task_label, normalize_device_id
 
 _REPORT_RETRY_BASE_SEC = 5
 _REPORT_RETRY_MAX_SEC = 300
@@ -39,6 +39,7 @@ class PendingTask:
     report_attempts: int = 0
     report_claim: int = 0
     report_next_attempt_at: float = 0
+    display_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +71,7 @@ def pending_task_to_dict(task: PendingTask) -> dict[str, Any]:
         "report_attempts": task.report_attempts,
         "report_claim": task.report_claim,
         "report_next_attempt_at": task.report_next_attempt_at,
+        "display_name": task.display_name,
     }
 
 
@@ -104,6 +106,7 @@ def pending_task_from_dict(data: dict[str, Any]) -> PendingTask | None:
             report_attempts=int(data.get("report_attempts") or 0),
             report_claim=int(data.get("report_claim") or 0),
             report_next_attempt_at=float(data.get("report_next_attempt_at") or 0),
+            display_name=str(data.get("display_name") or ""),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -115,6 +118,16 @@ class DeviceRecord:
     verified: bool = False
     last_seen: float = field(default_factory=time.time)
     alias: str = ""
+
+
+def shorten_device_id(device: str) -> str:
+    if len(device) <= 16:
+        return device
+    return f"{device[:8]}…{device[-4:]}"
+
+
+def device_display_label(device: str, alias: str = "") -> str:
+    return f"{alias}（{shorten_device_id(device)}）" if alias else device
 
 
 def match_device_ref(ref: str, devices: dict[str, DeviceRecord]) -> tuple[str | None, str | None]:
@@ -196,6 +209,21 @@ class MaaStore:
             return await asyncio.to_thread(was_maa_seen_sync, user, norm, ttl)
         return False
 
+    async def last_seen_at(self, user: str, device: str, ttl: int) -> float | None:
+        """单进程下的最近轮询时间；分片状态仅保存在 Redis，返回 None。"""
+        if shard_ctx.sharding_active():
+            return None
+        norm = normalize_device_id(device)
+        if not norm:
+            return None
+        key = (user.strip(), norm)
+        now = time.time()
+        async with self._lock:
+            ts = self._seen.get(key)
+        if ts is not None and now - ts <= ttl:
+            return ts
+        return None
+
     def validate_new_alias(self, devices: dict[str, DeviceRecord], device: str, alias: str) -> str | None:
         name = (alias or "").strip()
         if not name:
@@ -223,7 +251,10 @@ class MaaStore:
         if user.strip() != user_key:
             return "MAA 用户标识符须填写你的 QQ 号，与当前账号不一致。"
         if not await self.was_seen(user, norm_device, ttl):
-            return "未检测到该设备向牛牛轮询，请先在 MAA 中配置远控端点并保存后再试。"
+            return (
+                "未检测到该设备向牛牛轮询，请先在 MAA「远程控制」填好对接地址并保存，"
+                "稍等几秒后再绑定；私聊「牛牛MAA对接地址」可查看需要填写的两条端点。"
+            )
         cfg = UserConfig(qq_id)
         devices = await self._load_devices(cfg)
         name = (alias or "").strip()
@@ -306,8 +337,7 @@ class MaaStore:
     def format_device_line(self, record: DeviceRecord, *, active: bool) -> str:
         mark = "（当前）" if active else ""
         if record.alias:
-            short = record.device if len(record.device) <= 12 else f"{record.device[:8]}…"
-            return f"- {record.alias} [{short}]{mark}"
+            return f"- {record.alias}（{shorten_device_id(record.device)}）{mark}"
         return f"- {record.device}{mark}"
 
     async def _set_active_device(self, qq_id: int, device: str) -> None:
@@ -352,6 +382,7 @@ class MaaStore:
         notify: NotifyTarget,
         *,
         attach_screenshot: bool,
+        display_names: list[str] | None = None,
     ) -> tuple[list[str], str | None]:
         user_key = str(qq_id)
         device = await self.get_active_device(qq_id)
@@ -376,9 +407,11 @@ class MaaStore:
         shard_pending = shard_ctx.sharding_active()
         task_ids: list[str] = []
         to_enqueue: list[PendingTask] = []
+        names = list(display_names or [])
         async with self._lock:
-            for spec in specs:
+            for index, spec in enumerate(specs):
                 task_id = str(ULID())
+                name = names[index] if index < len(names) else format_task_label(spec.task_type, spec.params)
                 rec = PendingTask(
                     task_id=task_id,
                     user=user_key,
@@ -386,6 +419,7 @@ class MaaStore:
                     task_type=spec.task_type,
                     params=spec.params,
                     notify=notify,
+                    display_name=name,
                 )
                 if not shard_pending:
                     self._pending[task_id] = rec
@@ -400,6 +434,7 @@ class MaaStore:
                     task_type="CaptureImage",
                     params=None,
                     notify=notify,
+                    display_name="截图",
                 )
                 if not shard_pending:
                     self._pending[shot_id] = rec
@@ -549,6 +584,49 @@ class MaaStore:
                 break
         return reports
 
+    async def pending_breakdown(self, qq_id: int, *, device: str | None = None) -> tuple[int, int] | None:
+        """返回 (待拉取, 已下发待汇报)；分片模式无法区分拉取状态时返回 None。"""
+        if shard_ctx.sharding_active():
+            return None
+        user_key = str(qq_id)
+        norm = normalize_device_id(device) if device else None
+        if device and not norm:
+            return (0, 0)
+        queued = 0
+        dispatched = 0
+        async with self._lock:
+            for task in self._pending.values():
+                if task.user != user_key or task.reported or task.report_state:
+                    continue
+                if norm is not None and task.device != norm:
+                    continue
+                if task.pulled_at is None:
+                    queued += 1
+                else:
+                    dispatched += 1
+        return (queued, dispatched)
+
+    async def pending_report_count(self, qq_id: int) -> int:
+        if shard_ctx.sharding_active():
+            return 0
+        user_key = str(qq_id)
+        async with self._lock:
+            return sum(
+                1
+                for task in self._pending.values()
+                if task.user == user_key and task.report_state in {"pending", "sending"}
+            )
+
+    async def task_display_label(self, task_id: str) -> str | None:
+        key = (task_id or "").strip()
+        if not key or shard_ctx.sharding_active():
+            return None
+        async with self._lock:
+            task = self._pending.get(key)
+        if task is None:
+            return None
+        return task.display_name or format_task_label(task.task_type, task.params)
+
     async def pending_count_for_user(self, qq_id: int) -> int:
         user_key = str(qq_id)
         if shard_ctx.sharding_active():
@@ -604,10 +682,18 @@ class MaaStore:
                 del self._pending[tid]
         return len(remove_ids)
 
-    async def pending_type_counts(self, qq_id: int, *, device: str | None = None) -> dict[str, int]:
+    async def pending_type_counts(
+        self,
+        qq_id: int,
+        *,
+        device: str | None = None,
+        pulled: bool | None = None,
+    ) -> dict[str, int]:
         user_key = str(qq_id)
         norm = normalize_device_id(device) if device else None
         if shard_ctx.sharding_active():
+            if pulled is not None:
+                return {}
             from pallas.core.platform.shard.coord.maa_pending_registry import (
                 pending_type_counts_sync,
             )
@@ -619,6 +705,8 @@ class MaaStore:
                 if t.user != user_key or t.reported or t.report_state:
                     continue
                 if norm is not None and t.device != norm:
+                    continue
+                if pulled is not None and (t.pulled_at is not None) != pulled:
                     continue
                 counts[t.task_type] = counts.get(t.task_type, 0) + 1
         return counts

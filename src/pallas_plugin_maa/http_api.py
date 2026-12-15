@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .config import get_maa_config
 from .store import maa_store
-from .tasks import normalize_device_id
+from .tasks import format_task_label, normalize_device_id
 
 MAA_HTTP_BODY_LIMIT = 80 * 1024 * 1024
 REPORT_RETRY_INTERVAL_SEC = 5
@@ -109,27 +109,68 @@ async def maa_report_status(request: Request) -> dict[str, str]:
     return {"message": "ok"}
 
 
-def report_message(report) -> list[MessageSegment]:
+REPORT_STATUS_LABELS = {"SUCCESS": "成功", "FAILED": "失败"}
+
+
+def format_report_status(status: str) -> str:
+    raw = (status or "").strip()
+    return REPORT_STATUS_LABELS.get(raw.upper(), raw or "未知")
+
+
+def task_result_header(label: str, status: str) -> str:
+    raw = (status or "").strip().upper()
+    if raw == "SUCCESS":
+        return f"MAA「{label}」已完成。"
+    if raw == "FAILED":
+        return f"MAA「{label}」执行失败。"
+    return f"MAA「{label}」已结束：{format_report_status(status)}。"
+
+
+async def report_message(report) -> list[MessageSegment]:
     task = report.task
-    lines = [f"MAA 任务 {task.task_id} 已结束：{report.status}"]
+    status_raw = (report.status or "").strip()
+    status_upper = status_raw.upper()
+    payload = (report.payload or "").strip()
+    label = task.display_name or format_task_label(task.task_type, task.params)
+
     if task.task_type == "HeartBeat":
-        lines.append(f"正在执行的任务：{report.payload or '（当前无顺序任务）'}")
-    elif task.task_type in {"CaptureImage", "CaptureImageNow"} and report.payload:
-        lines.append("截图如下：")
-        return [
-            MessageSegment.text("\n".join(lines)),
-            MessageSegment.image(f"base64://{report.payload}"),
+        if status_upper not in {"", "SUCCESS"}:
+            detail = payload[:500] or "未返回详情"
+            return [MessageSegment.text(f"MAA 心跳{format_report_status(status_raw)}：{detail}。")]
+        if payload:
+            target = await maa_store.task_display_label(payload)
+            detail = f"正在执行「{target}」" if target else f"正在执行任务 {payload[:120]}"
+        else:
+            detail = "当前没有正在执行的顺序任务"
+        return [MessageSegment.text(f"MAA 心跳：{detail}。")]
+
+    if task.task_type in {"CaptureImage", "CaptureImageNow"}:
+        if status_upper == "SUCCESS" and payload:
+            return [
+                MessageSegment.text(f"MAA「{label}」已完成：\n截图如下："),
+                MessageSegment.image(f"base64://{payload}"),
+            ]
+        lines = [
+            f"MAA「{label}」已完成，但未返回截图数据。"
+            if status_upper == "SUCCESS"
+            else task_result_header(label, status_raw),
         ]
-    elif report.payload:
-        lines.append(report.payload[:500])
+        if payload:
+            lines.append(f"详情：{payload[:500]}")
+        return [MessageSegment.text("\n".join(lines))]
+
+    lines = [task_result_header(label, status_raw)]
+    if payload:
+        lines.append(f"详情：{payload[:500]}")
     return [MessageSegment.text("\n".join(lines))]
 
 
 async def deliver_pending_report(report) -> bool:
     try:
+        message = await report_message(report)
         notify_error = await deliver_maa_notify(
             report.task.notify,
-            report_message(report),
+            message,
             task_id=report.task.task_id,
         )
     except asyncio.CancelledError:
